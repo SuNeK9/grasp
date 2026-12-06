@@ -1,0 +1,376 @@
+import json
+import os
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+SKILL = Path(__file__).resolve().parents[1] / "skills" / "grasp"
+SCRIPT = SKILL / "scripts" / "grasp.py"
+
+
+def example_set():
+    """The example items in the reference, exactly as an agent would copy them."""
+    block = (SKILL / "references" / "items.md").read_text().split("## An example set")[1].split("```")[1]
+    return [json.loads(line) for line in block.splitlines() if line.strip()]
+
+
+def item(idea, quality, **changes):
+    row = {
+        "idea": idea,
+        "quality": quality,
+        "technique": "practice-case",
+        "question": "1,000 at 10% a year, interest added yearly. How much after 2 years?",
+        "answer": "{value}",
+        "rule": "Says {value}, or says more than 1,200 because the second year earns interest on 1,100.",
+        "source": "worked out by the script",
+        "check": {"kind": "computed", "expr": "round(1000 * 1.1 ** 2)", "expect": 1210},
+    }
+    row.update(changes)
+    return row
+
+
+class Base(unittest.TestCase):
+    def setUp(self):
+        self.home = tempfile.TemporaryDirectory()
+        self.addCleanup(self.home.cleanup)
+        self.day = "2026-12-03"
+
+    def run_cli(self, *args, stdin=None, ok=True):
+        env = dict(os.environ, GRASP_HOME=self.home.name, GRASP_TODAY=self.day)
+        done = subprocess.run([sys.executable, str(SCRIPT), *args], input=stdin, capture_output=True, text=True, env=env)
+        if ok:
+            self.assertEqual(done.returncode, 0, done.stderr + done.stdout)
+        return done
+
+    def add(self, *items, ok=True, subject="compound interest", met=False):
+        args = ["add", subject] + (["--met"] if met else [])
+        return self.run_cli(*args, stdin="\n".join(json.dumps(i) for i in items), ok=ok)
+
+    def session(self, command="check", subject="compound interest"):
+        return self.run_cli("start", command, subject).stdout.strip()
+
+    def record(self, session, number, result, sure="yes", *more, ok=True):
+        return self.run_cli("record", session, f"compound-interest-{number}", result, "--sure", sure, *more, ok=ok)
+
+    def items_file(self, subject="compound-interest"):
+        return Path(self.home.name) / "subjects" / subject / "items.jsonl"
+
+
+class GraspTest(Base):
+    def test_first_check_gives_a_card_and_a_later_date(self):
+        self.add(item("growth on growth", "understanding"), item("monthly versus yearly", "application"),
+                 item("monthly versus yearly", "judgment"))
+        session = self.session()
+        self.record(session, 1, "got", "yes", "--note", "1,210")
+        self.record(session, 2, "missed")
+        self.record(session, 3, "got", "no")
+        card = self.run_cli("card", session).stdout
+        self.assertIn("you were sure of   2 of 3", card)
+        self.assertIn("you got            2 of 3", card)
+        self.assertIn("sure and wrong: 1", card)
+        self.assertIn("right but not sure: 1", card)
+        self.assertIn("not tested today: retention", card)
+        self.assertIn("next test: 5 Dec 2026", card)
+        self.assertIn("Nothing is due today", self.run_cli("due").stdout)
+        self.assertTrue((Path(self.home.name) / "PROGRESS.md").exists())
+
+    def test_the_reference_example_set_is_accepted_and_opens_with_a_judgment_pair(self):
+        rows = example_set()
+        self.add(*rows)
+        first, second, third = rows[:3]
+        # The model's judgment test is two similar cases; a changed detail is not a new surface.
+        self.assertEqual((first["quality"], second["quality"]), ("judgment", "judgment"))
+        self.assertEqual(first["idea"], second["idea"])
+        self.assertEqual(third["quality"], "application")
+        for row in rows:
+            if "says" in row["rule"].lower():
+                self.assertRegex(row["question"].lower(), r"what decides|why|how do you know|tell")
+
+    def test_the_readme_card_is_what_the_script_prints_for_that_session(self):
+        rows = example_set()
+        check = self.run_cli("start", "check", "compound interest", "--target", "compare two loan offers").stdout.strip()
+        self.add(*rows[:2])
+        self.record(check, 1, "got", "yes", "--note", "picked B, gave the reason")
+        self.record(check, 2, "missed", "yes", "--note", "picked B again")
+        self.add(*rows[2:])
+        self.record(check, 3, "got", "no", "--note", "picked A, worked out 11,268")
+        self.record(check, 4, "got", "yes", "--note", "said 1,210")
+        self.record(check, 5, "got", "yes", "--note", "clear, no jargon")
+        readme = (SKILL.parents[1] / "README.md").read_text()
+        shown = readme.split("```\ncompound interest")[1].split("```")[0]
+        self.assertEqual("compound interest" + shown, self.run_cli("card", check).stdout)
+
+    def test_a_check_that_stops_after_the_opening_pair_still_gives_a_card(self):
+        self.add(*example_set())
+        check = self.session()
+        self.record(check, 1, "got", "yes", "--note", "picked B, gave the reason")
+        self.record(check, 2, "missed", "yes", "--note", "picked B again")
+        card = self.run_cli("card", check).stdout
+        self.assertIn("you got            1 of 2", card)
+        self.assertIn("sure and wrong: 1", card)
+        self.assertIn("application", card.split("not tested today:")[1])
+        learn = self.session("learn")
+        self.record(learn, 3, "got", "no")
+        progress = self.run_cli("progress").stdout
+        self.assertIn("| judgment | 1 of 2 | missed on 2026-12-03 |", progress)
+        self.assertIn("| application | 1 of 1 | got it on 2026-12-03 |", progress)
+
+    def test_a_pass_after_a_delay_widens_the_gap_and_a_miss_resets_it(self):
+        self.add(item("growth on growth", "understanding"), item("growth on growth", "application"))
+        first = self.session()
+        self.record(first, 1, "got")
+        self.day = "2026-12-05"
+        due = json.loads(self.run_cli("due", "--json").stdout)
+        self.assertEqual([row["idea"] for row in due["due"]], ["growth-on-growth"])
+        self.assertEqual(due["due"][0]["unused_items"], ["compound-interest-2"])
+        second = self.session("review")
+        self.assertIn("2026-12-12", self.record(second, 2, "got").stdout)
+        self.assertNotIn("not tested today: retention", self.run_cli("card", second).stdout)
+        self.day = "2026-12-12"
+        third = self.session("review")
+        self.assertIn("2026-12-14", self.record(third, 1, "missed").stdout)
+        progress = self.run_cli("progress").stdout
+        self.assertIn("| retention | 1 of 2 after a delay |", progress)
+        self.assertIn("When you were sure: right 2 of 3.", progress)
+
+    def test_a_miss_on_the_same_day_as_a_delayed_pass_takes_the_longer_gap_back(self):
+        self.add(item("growth on growth", "understanding"))
+        self.record(self.session(), 1, "got")
+        self.day = "2026-12-05"
+        review = self.session("review")
+        self.assertIn("2026-12-12", self.record(review, 1, "got").stdout)
+        self.assertIn("2026-12-07", self.record(review, 1, "missed").stdout)
+
+    def test_practice_on_the_same_day_is_not_a_delayed_test(self):
+        self.add(item("growth on growth", "understanding"))
+        session = self.session("learn")
+        self.record(session, 1, "missed", "no")
+        self.record(session, 1, "got")
+        self.assertIn("| retention | not tested: needs a delay |", self.run_cli("progress").stdout)
+
+    def test_a_question_that_was_prepared_but_never_asked_earns_no_retention(self):
+        self.add(item("growth on growth", "understanding"), item("rule of 72", "recall", technique="retrieval"))
+        self.record(self.session(), 1, "got")
+        self.day = "2026-12-05"
+        due = json.loads(self.run_cli("due", "--json").stdout)
+        self.assertEqual([row["idea"] for row in due["due"]], ["growth-on-growth"])
+        review = self.session("review")
+        self.record(review, 2, "got")
+        self.assertIn("| retention | not tested: needs a delay |", self.run_cli("progress").stdout)
+
+    def test_material_the_learner_kept_comes_due_after_the_first_gap(self):
+        out = self.add(item("rule of 72", "recall", technique="retrieval"), met=True).stdout
+        self.assertIn("next test of this material: 5 Dec 2026", out)
+        self.assertTrue((Path(self.home.name) / "PROGRESS.md").exists())
+        early = json.loads(self.run_cli("due", "--json").stdout)
+        self.assertEqual(early["due"], [])
+        self.assertEqual(early["next_due"], "2026-12-05")
+        self.assertIn("1 saved idea waiting for a first test.", self.run_cli("progress").stdout)
+        self.day = "2026-12-05"
+        due = json.loads(self.run_cli("due", "--json").stdout)
+        self.assertEqual(due["due"][0]["unused_items"], ["compound-interest-1"])
+        self.assertIn("2026-12-12", self.record(self.session("review"), 1, "got", "no").stdout)
+        self.assertIn("| retention | 1 of 1 after a delay |", self.run_cli("progress").stdout)
+
+    def test_rereading_on_the_due_day_is_not_a_retention_test(self):
+        self.add(item("rule of 72", "recall", technique="retrieval"), met=True)
+        self.day = "2026-12-05"
+        out = self.add(item("rule of 72", "understanding"), met=True).stdout
+        self.assertIn("next test of this material: 7 Dec 2026", out)
+        self.assertEqual(json.loads(self.run_cli("due", "--json").stdout)["due"], [])
+        self.record(self.session("review"), 1, "got")
+        self.assertIn("| retention | not tested: needs a delay |", self.run_cli("progress").stdout)
+
+    def test_the_target_is_kept_and_shown_on_the_card(self):
+        self.add(item("growth on growth", "understanding"))
+        session = self.run_cli("start", "check", "compound interest", "--target", "compare two loan offers").stdout.strip()
+        self.record(session, 1, "got")
+        card = self.run_cli("card", session).stdout
+        self.assertIn("target: compare two loan offers", card)
+        self.assertIn("To take it, say: review", card)
+
+    def test_an_item_without_a_rule_is_refused_and_nothing_is_stored(self):
+        done = self.add(item("growth on growth", "understanding"), item("x", "understanding", rule=" "), ok=False)
+        self.assertEqual(done.returncode, 2)
+        self.assertIn("missing rule", done.stderr)
+        self.assertFalse(self.items_file().exists())
+
+    def test_a_batch_with_an_unusable_idea_name_stores_nothing(self):
+        done = self.add(item("growth on growth", "understanding"), item("!!!", "understanding"), ok=False)
+        self.assertIn("cannot make a name", done.stderr)
+        self.assertFalse(self.items_file().exists())
+
+    def test_a_wrong_answer_key_is_caught_by_working_it_out(self):
+        bad = item("growth on growth", "understanding", check={"kind": "computed", "expr": "1000 * 1.1 ** 2", "expect": 1200})
+        self.assertIn("computed check failed", self.add(bad, ok=False).stderr)
+
+    def test_the_script_writes_the_computed_number_into_the_answer_and_the_rule(self):
+        self.add(item("growth on growth", "understanding"))
+        stored = json.loads(self.items_file().read_text())
+        self.assertEqual(stored["answer"], "1,210")
+        self.assertTrue(stored["rule"].startswith("Says 1,210,"))
+
+    def test_a_computed_answer_written_by_hand_is_refused(self):
+        bad = item("growth on growth", "understanding", answer="1,200")
+        self.assertIn("must contain {value}", self.add(bad, ok=False).stderr)
+        self.assertFalse(self.items_file().exists())
+
+    def test_a_negative_result_keeps_its_sign(self):
+        debt = {"kind": "computed", "expr": "2 - 5", "expect": -3}
+        self.add(item("owing", "understanding", check=debt))
+        self.assertEqual(json.loads(self.items_file().read_text())["answer"], "-3")
+        self.assertIn("ok: 1 items", self.run_cli("validate").stdout)
+        row = json.loads(self.items_file().read_text())
+        row["check"] = {"kind": "computed", "expr": "5 - 2", "expect": 3}
+        self.items_file().write_text(json.dumps(row) + "\n")
+        self.assertIn("does not state the computed value 3", self.run_cli("validate", ok=False).stdout)
+
+    def test_a_check_cannot_run_code(self):
+        bad = item("x", "understanding", check={"kind": "computed", "expr": "__import__('os').getcwd()", "expect": 1})
+        self.assertIn("only numbers", self.add(bad, ok=False).stderr)
+
+    def test_retention_cannot_be_tagged_on_an_item(self):
+        self.assertIn("read from the log", self.add(item("x", "retention"), ok=False).stderr)
+
+    def test_an_unchecked_key_is_stored_and_flagged_on_the_card(self):
+        self.add(item("why start early", "articulation", technique="teach-back", check={"kind": "none"}))
+        session = self.session()
+        self.record(session, 1, "got")
+        self.assertIn("1 of 1 answer keys had no independent check", self.run_cli("card", session).stdout)
+
+    def test_an_observable_check_counts_only_once_the_learner_has_looked(self):
+        look = {"kind": "observable", "how": "Open a calculator and work out 1000 x 1.1 x 1.1."}
+        self.add(item("growth on growth", "understanding", check=look), item("growth on growth", "application", check=look))
+        session = self.session()
+        self.record(session, 1, "got")
+        self.record(session, 2, "got", "yes", "--observed")
+        self.assertIn("1 of 2 answer keys had no independent check", self.run_cli("card", session).stdout)
+
+    def test_a_passage_from_a_local_file_or_a_note_is_a_valid_source(self):
+        quoted = {"kind": "source", "where": "notes/interest.md", "quote": "Interest earns interest."}
+        self.add(item("growth on growth", "understanding", check=quoted), met=True)
+        missing = {"kind": "source", "where": "notes/interest.md"}
+        self.assertIn("a source check needs", self.add(item("x", "understanding", check=missing), ok=False).stderr)
+
+    def test_two_sessions_started_together_get_different_ids(self):
+        ids = {self.session("learn", "compound interest") for _ in range(5)}
+        self.assertEqual(len(ids), 5)
+
+    def test_an_item_from_another_subject_is_refused_outside_a_review(self):
+        self.add(item("growth on growth", "understanding"))
+        other = self.session("learn", "bicycles")
+        done = self.record(other, 1, "got", ok=False)
+        self.assertIn("belongs to compound-interest", done.stderr)
+        self.record(self.session("review", "review"), 1, "got")
+
+    def test_c_and_its_relatives_stay_separate_subjects(self):
+        for subject in ("C", "C++", "C#"):
+            self.add(item("pointers", "understanding"), subject=subject)
+        self.assertEqual(sorted(p.name for p in (Path(self.home.name) / "subjects").iterdir()), ["c", "c-plus-plus", "c-sharp"])
+        session = self.session("check", "C++")
+        self.run_cli("record", session, "c-plus-plus-1", "got", "--sure", "yes")
+        self.assertTrue(self.run_cli("card", session).stdout.startswith("C++"))
+        self.assertIn("## C++", self.run_cli("progress").stdout)
+
+    def test_words_that_differ_only_by_a_vowel_mark_stay_separate(self):
+        self.add(item("बचत", "understanding"), subject="दिन")
+        self.add(item("बचत", "understanding"), subject="दीन")
+        self.assertEqual(len(list((Path(self.home.name) / "subjects").iterdir())), 2)
+        self.assertIn("ok: 2 items", self.run_cli("validate").stdout)
+
+    def test_validate_reports_a_log_line_for_an_unknown_item(self):
+        self.add(item("growth on growth", "understanding"))
+        session = self.session()
+        self.record(session, 1, "got")
+        self.assertIn("ok: 1 items, 1 attempts", self.run_cli("validate").stdout)
+        with (Path(self.home.name) / "log.jsonl").open("a") as handle:
+            handle.write(json.dumps({"type": "attempt", "session": session, "item": "nope", "result": "got"}) + "\n")
+        done = self.run_cli("validate", ok=False)
+        self.assertEqual(done.returncode, 1)
+        self.assertIn("unknown item 'nope'", done.stdout)
+
+    def test_a_folder_that_already_holds_other_files_is_never_written_to(self):
+        notes = Path(self.home.name) / "PROGRESS.md"
+        notes.write_text("my own notes")
+        done = self.add(item("growth on growth", "understanding"), met=True, ok=False)
+        self.assertIn("was not made by grasp", done.stderr)
+        self.assertEqual(notes.read_text(), "my own notes")
+        self.assertEqual(sorted(p.name for p in Path(self.home.name).iterdir()), ["PROGRESS.md"])
+
+    def test_a_stray_file_with_the_markers_name_does_not_make_a_folder_ours(self):
+        notes = Path(self.home.name) / "PROGRESS.md"
+        notes.write_text("my own notes")
+        (Path(self.home.name) / ".grasp").mkdir()
+        self.assertIn("was not made by grasp", self.run_cli("progress", ok=False).stderr)
+        (Path(self.home.name) / ".grasp").rmdir()
+        (Path(self.home.name) / ".grasp").write_text("something else")
+        self.assertIn("was not made by grasp", self.run_cli("progress", ok=False).stderr)
+        self.assertEqual(notes.read_text(), "my own notes")
+
+    def test_the_subject_map_is_saved_through_the_script(self):
+        out = self.run_cli("map", "C++", stdin="# C++\n\nWhere it fits: compiled languages.").stdout.strip()
+        saved = Path(self.home.name) / "subjects" / "c-plus-plus" / "map.md"
+        self.assertEqual(Path(out).resolve(), saved.resolve())
+        self.assertTrue(saved.read_text().startswith("# C++"))
+        self.assertIn("the map is empty", self.run_cli("map", "C++", stdin="  ", ok=False).stderr)
+
+    def test_a_second_map_cannot_wipe_the_first_without_reading_it(self):
+        self.run_cli("map", "bicycles", stdin="Gears: a bigger rear cog is easier to pedal.")
+        done = self.run_cli("map", "bicycles", stdin="Brakes: the front brake does most of the stopping.", ok=False)
+        self.assertIn("already has a map", done.stderr)
+        self.assertIn("Gears:", self.run_cli("map", "bicycles", "--show").stdout)
+        self.run_cli("map", "bicycles", "--replace", stdin="Gears: a bigger rear cog is easier.\nBrakes: front does most.")
+        shown = self.run_cli("map", "bicycles", "--show").stdout
+        self.assertIn("Gears:", shown)
+        self.assertIn("Brakes:", shown)
+        self.assertIn("No map saved", self.run_cli("map", "trains", "--show").stdout)
+
+    def test_a_learners_file_named_like_a_scratch_file_is_left_alone(self):
+        self.add(item("growth on growth", "understanding"))
+        draft = Path(self.home.name) / "PROGRESS.md.tmp"
+        draft.write_text("my draft")
+        self.run_cli("progress")
+        self.assertEqual(draft.read_text(), "my draft")
+        self.assertEqual([p.name for p in Path(self.home.name).iterdir() if p.name.startswith(".grasp-")], [])
+
+    def test_an_attempt_is_reported_saved_even_when_the_progress_page_cannot_be_rebuilt(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        self.add(item("growth on growth", "understanding"))
+        session = self.session()
+        page = Path(self.home.name) / "PROGRESS.md"
+        page.unlink()
+        page.symlink_to(Path(outside.name) / "elsewhere.md")
+        done = self.record(session, 1, "got")
+        self.assertIn("recorded compound-interest-1", done.stdout)
+        self.assertIn("Do not repeat the save", done.stdout)
+        page.unlink()
+        self.assertIn("ok: 1 items, 1 attempts", self.run_cli("validate").stdout)
+
+    def test_nothing_is_written_through_a_link(self):
+        outside = tempfile.TemporaryDirectory()
+        self.addCleanup(outside.cleanup)
+        notes = Path(outside.name) / "notes.md"
+        notes.write_text("my own notes")
+        self.add(item("growth on growth", "understanding"))
+        root = Path(self.home.name)
+        (root / "PROGRESS.md").unlink()
+        (root / "PROGRESS.md").symlink_to(notes)
+        self.assertIn("is a link", self.run_cli("progress", ok=False).stderr)
+        (root / "subjects" / "bicycles").symlink_to(outside.name, target_is_directory=True)
+        self.assertIn("is a link or leads outside", self.run_cli("map", "bicycles", stdin="Gears", ok=False).stderr)
+        self.assertIn("is a link or leads outside", self.add(item("gears", "understanding"), subject="bicycles", ok=False).stderr)
+        self.assertEqual(notes.read_text(), "my own notes")
+        self.assertEqual(sorted(p.name for p in Path(outside.name).iterdir()), ["notes.md"])
+
+    def test_a_folder_grasp_made_keeps_working_after_other_files_appear(self):
+        self.add(item("growth on growth", "understanding"))
+        (Path(self.home.name) / "private.txt").write_text("mine")
+        self.assertIn("ok: 1 items", self.run_cli("validate").stdout)
+        self.assertEqual((Path(self.home.name) / "private.txt").read_text(), "mine")
+
+
+if __name__ == "__main__":
+    unittest.main()
