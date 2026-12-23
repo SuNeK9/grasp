@@ -1,8 +1,9 @@
 # Writing practice items
 
-An item is one question with everything needed to ask and grade it. It is stored before it
-is asked, and it must make sense alone: a review may ask it weeks later, so never write
-"the same two banks" or "as before".
+An item is one question with everything needed to ask and grade it. Decide the key and
+rule before asking. Store them only at reveal, since the learner can see tool inputs.
+For material saved with `keep`, store the items immediately. Every question must make
+sense alone because a review can ask it weeks later.
 
 ## Format
 
@@ -92,11 +93,32 @@ no independent check and says so.
 
 ## Notes on grading
 
-- Decide `got` or `missed` from the rule before you say anything about the answer.
+- In a lesson, let the learner complete their reasoning before grading. In a check or
+  review, preserve the unaided decision. Never give a hint between the opening cases.
+  A response that still falls short of a sound, fully stated rule is `missed`.
+- Test a counterexample even when it comes inside an answer. Give provisional feedback
+  on an unchecked key. For an actual objection, settle it before grading. If the key
+  fails or the objection remains open, use `record <session> <item> unresolved --note
+  "<objection>"` with confidence only if stated. If already recorded, use
+  `dispute <session> <item> --note "<objection>"` and give the revised short recap.
+  Preserve the original attempt. Use a fresh, independently checked item for the same
+  idea to assess it again. Only confirmed grades count toward scores and change the interval.
 - The script can prove a number. It cannot prove that your rule fits your answer. Read the
   two together before you add an item; if a rule would mark the stored answer wrong, the
   item is broken. Do not grade with it. Tell the learner, fix it, and ask again.
-- When the rule asks for a reason, the right choice with no reason is `missed`. The question
-  should already have asked for it; if they still gave none, ask "why?" once, then grade.
+- If a required reason is missing, ask “What led you there?” once, whichever choice they
+  made. Give no hint. If a reason is still missing, the answer is `missed`.
+- After a follow-up, grade the completed answer before feedback and record **one** attempt.
+  For an unchanged choice explained after a neutral request, use
+  `--initial "<choice>" --reason "<reason>"`. This counts as unaided only when no hint
+  was given. For a changed choice or a hint, use `--initial "<first choice>" --final
+  "<completed answer>"` instead.
+  Keep each brief. Pass `--initial-sure yes|no` and `--sure yes|no` only for the stages
+  where confidence was stated. For `--reason`, the same choice keeps its confidence
+  unless they update it. Never carry it to a changed answer. A correction earns credit as
+  prompted. If a hint precedes their first answer, use `--prompted` without inventing a
+  first choice. Neither case proves independent performance. A tool allowed by the goal
+  (such as notes) is not a tutor prompt. Once you give feedback or show the solution,
+  keep the original grade. Acknowledge their correction and test it on a fresh case.
 - The `--note` on `record` says what they did in at most 60 characters: "picked B, gave the
   reason", "said 36%, not 43%". It appears on the card.

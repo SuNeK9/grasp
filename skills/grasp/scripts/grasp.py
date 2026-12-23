@@ -40,6 +40,7 @@ TECHNIQUES = [
     "teach-back",
 ]
 CHECK_KINDS = ["computed", "source", "observable", "none"]
+CONFIDENCE = {"yes": True, "no": False, "unstated": None}
 COMMANDS = ["check", "learn", "keep", "review"]
 DEFAULT_GAPS = [2, 7, 21, 60]
 REQUIRED = ["idea", "quality", "technique", "question", "answer", "rule", "source", "check"]
@@ -181,8 +182,45 @@ def log_rows():
     return read_jsonl(home() / "log.jsonl")
 
 
+def graded_log():
+    rows = log_rows()
+    latest = {}
+    for row in rows:
+        if row.get("type") == "attempt":
+            latest[row["session"], row["item"]] = row
+        elif row.get("type") == "dispute":
+            previous = latest.get((row["session"], row["item"]))
+            if previous:
+                previous.update(result="unresolved", objection=row["note"])
+    return rows
+
+
 def attempts():
-    return [row for row in log_rows() if row.get("type") == "attempt"]
+    return [r for r in graded_log() if r.get("type") == "attempt"]
+
+
+def confirmed(row):
+    return row.get("checked") and row["result"] != "unresolved"
+
+
+def prompted(row):
+    return row.get("prompted", False) or ("initial" in row and not row.get("reason_only"))
+
+
+def independent(row):
+    return confirmed(row) and not prompted(row)
+
+
+def score(rows):
+    parts = []
+    for helped, label in ((False, "without a prompt"), (True, "after a prompt")):
+        group = [r for r in rows if confirmed(r) and prompted(r) == helped]
+        if group:
+            right = sum(r["result"] == "got" for r in group)
+            parts.append(f"{label}: {right} of {len(group)} correct")
+        elif not helped:
+            parts.append("without a prompt: no confirmed attempts")
+    return " · ".join(parts)
 
 
 def subject_names():
@@ -331,25 +369,56 @@ def met_dates():
     return met
 
 
-def idea_states(rows=None):
-    """Per idea: last attempt date, streak of passes after a delay, next due date."""
+def review_history(rows):
+    """Replay the goal at each attempt so later goal changes cannot regrade old reviews."""
     states = {}
+    delayed = []
+    off_target = {}
     ladder = gaps()
-    for row in rows if rows is not None else attempts():
+    read = met_dates()
+    sessions = {r["session"]: r for r in log_rows() if r["type"] == "session"}
+    for row in rows:
         state = states.setdefault(idea_key(row), {"last": None, "streak": 0, "items": [], "attempts": 0})
-        # Any miss resets the gap; only a pass after a delay earns a longer one.
-        if row["result"] == "missed":
-            state["streak"] = 0
-        elif row.get("delayed"):
-            state["streak"] += 1
-        state["last"] = row["date"]
-        state["attempts"] += 1
+        source = sessions[row["session"]]
+        goal = source.get("goal_quality")
+        changed = bool(goal and state.get("quality") and goal != state["quality"])
+        if changed:
+            state.update(streak=0, attempts=0)
+        if "quality" not in state or (source["command"] != "review" and
+                                      (goal or not state.get("target") or not state.get("established"))):
+            state["quality"] = goal or row["quality"]
+            state["target"] = source.get("target")
+            if goal:
+                state["established"] = True
         if row["item"] not in state["items"]:
             state["items"].append(row["item"])
         state["last_item"] = row["item"]
+        if state["last"] is None and idea_key(row) not in read:
+            state["last"] = row["date"]
+        miss = confirmed(row) and row["result"] == "missed"
+        if miss:
+            state.update(streak=0, last=row["date"])
+        # Explaining an idea in review cannot stand in for applying it.
+        if state["target"] and row["quality"] != state["quality"]:
+            if row.get("delayed"):
+                idea = row["idea"].replace("-", " ")
+                mismatch = f"{idea} tested {row['quality']} instead of {state['quality']}"
+                off_target.setdefault(row["session"], set()).add(mismatch)
+            if not state["attempts"]:
+                state["needs_check"] = True
+            continue
+        # The first encounter starts a review. Uncertain grades cannot move it.
+        if independent(row) or miss:
+            state["established"] = True
+            if independent(row) and row.get("delayed") and not changed:
+                delayed.append(row)
+                if not miss:
+                    state["streak"] += 1
+            state["last"] = row["date"]
+        state["needs_check"] = not independent(row)
+        state["attempts"] += 1
     # An idea the learner read and kept, but has not been tested on, is still scheduled.
     # A question that was only prepared and never asked is not: they never met it.
-    read = met_dates()
     for key in read:
         states.setdefault(key, {"last": None, "streak": 0, "items": [], "attempts": 0, "last_item": None})
     for key, state in states.items():
@@ -357,7 +426,11 @@ def idea_states(rows=None):
         state["seen"] = max(day for day in (state["last"], read.get(key)) if day)
         gap = ladder[min(state["streak"], len(ladder) - 1)]
         state["due"] = (dt.date.fromisoformat(state["seen"]) + dt.timedelta(days=gap)).isoformat()
-    return states
+    return states, delayed, off_target
+
+
+def idea_states(rows=None):
+    return review_history(attempts() if rows is None else rows)[0]
 
 
 def is_delayed(item, rows):
@@ -395,8 +468,62 @@ def cmd_start(args):
            "subject_name": name, "date": today().isoformat()}
     if args.target:
         row["target"] = args.target
+    if args.quality:
+        if args.command not in ("check", "learn") or not (args.target or "").strip():
+            raise Problem("--quality needs a check or learn session with --target")
+        row["goal_quality"] = args.quality
     append_jsonl(home() / "log.jsonl", row)
     print(session)
+
+
+def passed(row, lesson):
+    return (row is not None and independent(row) and row["result"] == "got"
+            and row["quality"] == lesson.get("quality", row["quality"]))
+
+
+def lesson_status(subject=None, *, include_withdrawn=False):
+    lessons = {}
+    last = {}
+    for row in graded_log():
+        if row["type"] == "session" and row["command"] == "learn":
+            lessons[row["session"]] = {"subject": row["subject_name"], "target": row.get("target")}
+            if "goal_quality" in row:
+                lessons[row["session"]]["quality"] = row["goal_quality"]
+        elif row["type"] == "attempt":
+            last[row["session"]] = row
+        elif row["type"] == "finish":
+            if include_withdrawn or row["next"] or passed(last.get(row["session"]), lessons[row["session"]]):
+                lessons[row["session"]]["next"] = row["next"]
+    if subject:
+        lessons = {sid: data for sid, data in lessons.items() if slug(data["subject"]) == slug(subject)}
+    return lessons
+
+
+def cmd_resume(args):
+    ensure_home()
+    pending = {}
+    for lesson in lesson_status(args.subject).values():
+        key = (slug(lesson["subject"]), lesson.get("target"))
+        if "next" in lesson or not pending.get(key, {}).get("next"):
+            pending[key] = lesson
+    print(json.dumps([r for r in pending.values() if r.get("next", True)], ensure_ascii=False))
+
+
+def cmd_finish(args):
+    ensure_home()
+    lessons = lesson_status(include_withdrawn=True)
+    if args.session not in lessons:
+        raise Problem("finish needs a learn session")
+    if args.next is not None and not args.next.strip():
+        raise Problem("describe the next task")
+    if "next" in lessons[args.session]:
+        raise Problem("this lesson already has a closing record")
+    if args.complete:
+        last = next((r for r in reversed(attempts()) if r["session"] == args.session), None)
+        if not passed(last, lessons[args.session]):
+            raise Problem("use --next until the final checked answer meets the target without a prompt")
+    append_jsonl(home() / "log.jsonl", {"type": "finish", "session": args.session, "next": args.next})
+    print("Lesson saved." if args.next else "Target met.")
 
 
 def cmd_add(args):
@@ -446,6 +573,14 @@ def cmd_add(args):
     refresh_progress()
 
 
+def cmd_item(args):
+    ensure_home()
+    item = all_items().get(args.id)
+    if item is None:
+        raise Problem(f"no item {args.id!r}")
+    print(json.dumps(item, ensure_ascii=False) if args.reveal else item["question"])
+
+
 def cmd_map(args):
     """Show or save the subject's map. The agent writes the words; the script puts them in the record."""
     ensure_home()
@@ -466,6 +601,18 @@ def cmd_map(args):
     print(path)
 
 
+def cmd_dispute(args):
+    ensure_home()
+    match = next((r for r in reversed(attempts())
+                  if r["session"] == args.session and r["item"] == args.item), None)
+    if not match or match["result"] == "unresolved" or not args.note.strip():
+        raise Problem("give a recorded grade and a short objection")
+    append_jsonl(home() / "log.jsonl", {"type": "dispute", "session": args.session,
+                                       "item": args.item, "note": args.note})
+    print("Marked unresolved. Use a fresh case with an independent check.")
+    refresh_progress()
+
+
 def cmd_record(args):
     ensure_home()
     session = session_row(args.session)
@@ -475,6 +622,8 @@ def cmd_record(args):
     if session["command"] != "review" and item["subject"] != session["subject"]:
         raise Problem(f"item {item['id']} belongs to {item['subject']}, but this session is on {session['subject']}")
     kind = item["check"]["kind"]
+    if args.result == "unresolved" and not (args.note or "").strip():
+        raise Problem("give the objection with --note")
     rows = attempts()
     row = {
         "type": "attempt",
@@ -486,11 +635,25 @@ def cmd_record(args):
         "idea": item["idea"],
         "quality": item["quality"],
         "result": args.result,
-        "sure": args.sure == "yes",
+        "sure": CONFIDENCE[args.sure],
         "delayed": is_delayed(item, rows),
         # An observable check only counts once the learner has actually looked.
         "checked": kind in ("computed", "source") or (kind == "observable" and args.observed),
     }
+    if args.prompted:
+        row["prompted"] = True
+    if args.reason is not None:
+        if args.prompted or args.final is not None or not args.reason.strip() or not (args.initial or "").strip():
+            raise Problem("--reason needs an unchanged --initial choice, no hint and no --final")
+        args.final = args.reason
+        row["reason_only"] = True
+    if args.initial is not None or args.final is not None or args.initial_sure is not None:
+        if not (args.initial or "").strip() or not (args.final or "").strip():
+            raise Problem("a prompted answer needs both --initial and --final")
+        row.update(initial=args.initial, initial_sure=CONFIDENCE[args.initial_sure or "unstated"],
+                   final=args.final)
+        if args.reason is not None and row["sure"] is None:
+            row["sure"] = row["initial_sure"]
     if args.note:
         row["note"] = args.note
     append_jsonl(home() / "log.jsonl", row)
@@ -499,58 +662,117 @@ def cmd_record(args):
     refresh_progress()
 
 
-def card_text(session):
+def brief_card(rows, lesson, due, gap):
+    lines = [score(rows)]
+    unresolved = sum(r["result"] == "unresolved" for r in rows)
+    provisional = sum(not confirmed(r) for r in rows) - unresolved
+    if unresolved or provisional:
+        lines.append(f"outside scores: {provisional} provisional, {unresolved} unresolved")
+    if gap:
+        lines.append(gap)
+    if lesson.get("next"):
+        lines.append(f"continue: {lesson['next']}")
+    elif "next" in lesson:
+        lines.append("target met in this lesson")
+    lines.append(f"review: {nice_date(due)}")
+    return "\n".join(lines)
+
+
+def card_text(session, brief=False):
     info = session_row(session)
-    rows = [row for row in attempts() if row["session"] == session]
+    history = attempts()
+    rows = [row for row in history if row["session"] == session]
     if not rows:
         raise Problem(f"session {session} has no recorded attempts yet")
+    states, delayed, off_target = review_history(history)
+    missing = off_target.get(session)
+    gap = "outside retention: " + ", ".join(sorted(missing)) if missing else ""
+    due = min(states[idea_key(row)]["due"] for row in rows)
+    lesson = lesson_status()[session] if info["command"] == "learn" else {}
+    if brief:
+        return brief_card(rows, lesson, due, gap)
     total = len(rows)
-    got = sum(row["result"] == "got" for row in rows)
-    sure = sum(row["sure"] for row in rows)
-    sure_wrong = sum(row["sure"] and row["result"] == "missed" for row in rows)
-    unsure_right = sum((not row["sure"]) and row["result"] == "got" for row in rows)
+    graded = [r for r in rows if confirmed(r)]
+    stated = [r for r in graded if r["sure"] is not None]
+    sure = sum(row["sure"] for row in stated)
+    sure_wrong = sum(row["sure"] and row["result"] == "missed" for row in stated)
+    unsure_right = sum(not row["sure"] and row["result"] == "got" for row in stated)
     title = info.get("subject_name") or info["subject"]
     head = f"{info['command']} · {nice_date(info['date'])}"
     lines = [f"{title}{' ' * max(2, 58 - len(title) - len(head))}{head}", ""]
     if info.get("target"):
         lines += [f"  target: {info['target']}", ""]
-    lines.append(f"  you were sure of   {sure} of {total}")
-    lines.append(f"  you got            {got} of {total}")
+    if len(graded) < total:
+        lines.append(f"  attempts: {total}   confirmed grades: {len(graded)}")
+    if graded:
+        lines.append("  " + score(graded))
+    if stated:
+        lines.append(f"  you were sure of   {sure} of {len(stated)}")
+    if len(stated) < len(graded):
+        lines.append(f"  confidence unstated on {len(graded) - len(stated)} of {len(graded)} confirmed answers")
     lines.append("")
     width = max(len(row["quality"]) for row in rows)
     for row in rows:
-        mark = "got it" if row["result"] == "got" else "missed"
+        mark = "got it" if row["result"] == "got" else row["result"]
         flag = ""
-        if row["sure"] and row["result"] == "missed":
+        if mark == "unresolved":
+            flag = "  " + row.get("objection", "")
+        elif not confirmed(row):
+            flag = "  (provisional)"
+        elif row["sure"] and row["result"] == "missed":
             flag = "  (you were sure)"
-        elif not row["sure"] and row["result"] == "got":
+        elif row["sure"] is False and row["result"] == "got":
             flag = "  (you were not sure)"
+        if prompted(row):
+            mark += " after a prompt"
         lines.append(f"  {row['quality']:<{width}}  {mark:<6}  {row.get('note', '')}{flag}".rstrip())
+        if "initial" in row:
+            labels = {True: "sure", False: "unsure", None: "unstated"}
+            stage = "reason without a hint" if row.get("reason_only") else "after a prompt"
+            lines.append(f"    before feedback: {row['initial']} ({labels[row['initial_sure']]})"
+                         f" -> {row['final']} ({labels[row['sure']]}) {stage}")
     lines += ["", "  one question per row: a first reading, not a verdict.", ""]
     if sure_wrong:
         lines.append(f"  sure and wrong: {sure_wrong}. These are the ones to revisit first.")
     if unsure_right:
         lines.append(f"  right but not sure: {unsure_right}. Worth one more look.")
-    tested = {row["quality"] for row in rows}
+    tested = {row["quality"] for row in graded}
     untested = [quality for quality in QUALITIES if quality not in tested]
-    if not any(row["delayed"] for row in rows):
+    if gap:
+        lines.append("  " + gap)
+    if not any(row["session"] == session for row in delayed):
         untested.insert(0, "retention")
     if untested:
-        lines.append(f"  not tested today: {', '.join(untested)}")
-        if "retention" in untested:
-            lines.append("  retention can only be tested after a delay.")
+        lines.append(f"  not confirmed today: {', '.join(untested)}" if len(graded) < total
+                     else f"  not tested today: {', '.join(untested)}")
+        if "retention" in untested and not gap:
+            lines.append("  retention needs a later unaided try." if any(prompted(r) for r in rows)
+                         else "  retention can only be tested after a delay.")
     unchecked = sum(not row.get("checked") for row in rows)
     if unchecked:
-        lines.append(f"  {unchecked} of {total} answer keys had no independent check. Treat those results as provisional.")
-    states = idea_states()
-    due = min(states[idea_key(row)]["due"] for row in rows)
+        lines.append(f"  {unchecked} of {total} answer keys had no independent check.")
+    if len(graded) < total:
+        lines.append("  Scores use confirmed grades only. Try a fresh case for the rest.")
     lines.append(f"  next test: {nice_date(due)}. To take it, say: review")
+    if info["command"] == "learn":
+        ideas = dict.fromkeys(row["idea"].replace("-", " ") for row in rows)
+        lines.append("  review practice: " + ", ".join(ideas))
+        if lesson.get("next"):
+            lines.append(f"  continue {title}: {lesson['next']}")
+        elif "next" in lesson:
+            lines.append("  target met in this lesson")
     return "\n".join(lines)
 
 
 def cmd_card(args):
     ensure_home()
-    print(card_text(args.session))
+    session = args.session
+    if not session:
+        rows = attempts()
+        if not rows:
+            raise Problem("no recorded attempts yet")
+        session = rows[-1]["session"]
+    print(card_text(session, args.brief))
     refresh_progress()
 
 
@@ -567,9 +789,13 @@ def due_list(include_all=False):
             "due": state["due"],
             "days_overdue": (today() - dt.date.fromisoformat(state["due"])).days,
             "passes_after_delay": state["streak"],
+            "needs_check": state.get("needs_check", False),
+            "target": state.get("target"),
+            "quality": state.get("quality"),
             "last_item": state.get("last_item"),
             "items": candidates,
-            "unused_items": [item_id for item_id in candidates if item_id not in state["items"]],
+            "unused_items": [item_id for item_id in candidates if item_id not in state["items"]
+                             and (not state.get("target") or items[item_id]["quality"] == state["quality"])],
         })
     return out
 
@@ -600,14 +826,15 @@ def cmd_due(args):
 def progress_text():
     rows = attempts()
     lines = ["# Progress", "", f"Rebuilt on {nice_date(today().isoformat())} by grasp.py. Do not edit by hand.", ""]
-    states = idea_states(rows)
+    states, eligible, _ = review_history(rows)
     if not states:
         lines.append("Nothing recorded yet.")
         return "\n".join(lines) + "\n"
     names = subject_names()
     for subject in sorted({key[0] for key in states}):
-        mine = [row for row in rows if row["subject"] == subject]
-        waiting = sum(1 for key, state in states.items() if key[0] == subject and not state["attempts"])
+        practice = [row for row in rows if row["subject"] == subject]
+        mine = [r for r in practice if confirmed(r)]
+        waiting = sum(1 for key, state in states.items() if key[0] == subject and not state["items"])
         lines += [f"## {names.get(subject, subject)}", "", "| Quality | Last 5 attempts | Latest |", "|---|---|---|"]
         for quality in QUALITIES:
             tagged = [row for row in mine if row["quality"] == quality]
@@ -615,25 +842,33 @@ def progress_text():
                 lines.append(f"| {quality} | not tested | |")
                 continue
             recent = tagged[-5:]
-            lines.append(f"| {quality} | {sum(r['result'] == 'got' for r in recent)} of {len(recent)} | "
-                         f"{'got it' if tagged[-1]['result'] == 'got' else 'missed'} on {tagged[-1]['date']} |")
-        delayed = [row for row in mine if row["delayed"]]
+            last = recent[-1]
+            result = "got it" if last["result"] == "got" else "missed"
+            if prompted(last):
+                result += " after a prompt"
+            lines.append(f"| {quality} | {score(recent)} | {result} on {last['date']} |")
+        delayed = [row for row in eligible if row["subject"] == subject]
         if delayed:
             lines.append(f"| retention | {sum(r['result'] == 'got' for r in delayed)} of {len(delayed)} after a delay | "
                          f"{'got it' if delayed[-1]['result'] == 'got' else 'missed'} on {delayed[-1]['date']} |")
         else:
-            lines.append("| retention | not tested: needs a delay | |")
+            lines.append("| retention | not tested: needs a delayed, unaided try at the goal | |")
         lines.append("")
         if waiting:
             lines.append(f"{waiting} saved idea{'s' if waiting != 1 else ''} waiting for a first test.")
-        if mine:
-            sure = [row for row in mine if row["sure"]]
-            unsure = [row for row in mine if not row["sure"]]
-            lines.append(f"When you were sure: right {sum(r['result'] == 'got' for r in sure)} of {len(sure)}. "
-                         f"When you were not sure: right {sum(r['result'] == 'got' for r in unsure)} of {len(unsure)}.")
-        unchecked = sum(not row.get("checked") for row in mine)
-        if unchecked:
-            lines.append(f"{unchecked} of {len(mine)} results rest on an answer key with no independent check.")
+        if any(prompted(r) for r in mine):
+            lines.append("Retention counts unaided attempts only.")
+        for flag, label in ((True, "sure"), (False, "not sure")):
+            stated = [row for row in mine if row["sure"] is flag]
+            if stated:
+                lines.append(f"When you were {label}, {score(stated)}.")
+        unstated = sum(r["sure"] is None for r in mine)
+        if unstated:
+            lines.append(f"Confidence unstated: {unstated}.")
+        if len(practice) != len(mine):
+            unresolved = sum(r["result"] == "unresolved" for r in practice)
+            lines.append(f"Outside scores: {len(practice) - len(mine) - unresolved} provisional, "
+                         f"{unresolved} unresolved.")
         due = min(state["due"] for key, state in states.items() if key[0] == subject)
         lines += [f"Next test: {due}.", ""]
     return "\n".join(lines) + "\n"
@@ -669,18 +904,46 @@ def cmd_validate(args):
             items[item.get("id")] = item
             found += [f"{label}: {problem}" for problem in item_problems(item)]
     sessions = set()
+    lessons = set()
+    recorded = set()
     for number, row in enumerate(log_rows(), 1):
         if row.get("type") == "session":
+            if "goal_quality" in row and (row["goal_quality"] not in QUALITIES or not row.get("target")
+                                          or row.get("command") not in ("learn", "check")):
+                found.append(f"log line {number}: invalid goal quality")
             if row.get("session") in sessions:
                 found.append(f"log line {number}: session id {row.get('session')!r} used twice")
             sessions.add(row.get("session"))
+            if row.get("command") == "learn":
+                lessons.add(row.get("session"))
+        elif row.get("type") == "finish":
+            task = row.get("next")
+            if row.get("session") not in lessons or "next" not in row or (
+                    task is not None and (not isinstance(task, str) or not task.strip())):
+                found.append(f"log line {number}: invalid lesson ending")
+            lessons.discard(row.get("session"))
         elif row.get("type") == "attempt":
             if row.get("item") not in items:
                 found.append(f"log line {number}: attempt on unknown item {row.get('item')!r}")
             if row.get("session") not in sessions:
                 found.append(f"log line {number}: attempt in unknown session {row.get('session')!r}")
-            if row.get("result") not in ("got", "missed"):
-                found.append(f"log line {number}: result must be got or missed")
+            if row.get("result") not in ("got", "missed", "unresolved"):
+                found.append(f"log line {number}: invalid result")
+            if "sure" not in row or (row["sure"] is not None and not isinstance(row["sure"], bool)):
+                found.append(f"log line {number}: invalid confidence")
+            if "prompted" in row and not isinstance(row["prompted"], bool):
+                found.append(f"log line {number}: invalid prompt flag")
+            if "reason_only" in row and (row["reason_only"] is not True or row.get("prompted")):
+                found.append(f"log line {number}: invalid reason-only follow-up")
+            if {"initial", "initial_sure", "final", "reason_only"}.intersection(row):
+                if (not all(isinstance(row.get(k), str) and row[k].strip() for k in ("initial", "final"))
+                        or "initial_sure" not in row
+                        or (row["initial_sure"] is not None and not isinstance(row["initial_sure"], bool))):
+                    found.append(f"log line {number}: incomplete prompted answer")
+            recorded.add((row.get("session"), row.get("item")))
+        elif row.get("type") == "dispute":
+            if (row.get("session"), row.get("item")) not in recorded or not row.get("note"):
+                found.append(f"log line {number}: invalid dispute")
         else:
             found.append(f"log line {number}: unknown type {row.get('type')!r}")
     if found:
@@ -697,12 +960,26 @@ def main(argv=None):
     start.add_argument("command", choices=COMMANDS)
     start.add_argument("subject", nargs="?", help="what is being learned; a review may leave it out")
     start.add_argument("--target", help="what the learner wants to be able to do, in their words")
+    start.add_argument("--quality", choices=QUALITIES, help="the ability the final task must demonstrate")
     start.set_defaults(run=cmd_start)
+    resume = sub.add_parser("resume", help="list unfinished lessons, optionally for one subject")
+    resume.add_argument("subject", nargs="?")
+    resume.set_defaults(run=cmd_resume)
+    finish = sub.add_parser("finish", help="save the next task or mark a lesson goal complete")
+    finish.add_argument("session")
+    ending = finish.add_mutually_exclusive_group(required=True)
+    ending.add_argument("--next", help="the next concrete task toward the target")
+    ending.add_argument("--complete", action="store_true")
+    finish.set_defaults(run=cmd_finish)
     add = sub.add_parser("add", help="check and store practice items, one JSON object per line on stdin")
     add.add_argument("subject")
     add.add_argument("--file")
     add.add_argument("--met", action="store_true", help="the learner has read this material today and asked to keep it")
     add.set_defaults(run=cmd_add)
+    item = sub.add_parser("item", help="show only the question from a saved item")
+    item.add_argument("id")
+    item.add_argument("--reveal", action="store_true", help="include the key and grading rule after the attempt")
+    item.set_defaults(run=cmd_item)
     subject_map = sub.add_parser("map", help="save a subject's map, read from stdin")
     subject_map.add_argument("subject")
     subject_map.add_argument("--file")
@@ -712,13 +989,24 @@ def main(argv=None):
     record = sub.add_parser("record", help="record one attempt")
     record.add_argument("session")
     record.add_argument("item")
-    record.add_argument("result", choices=["got", "missed"])
-    record.add_argument("--sure", choices=["yes", "no"], required=True)
+    record.add_argument("result", choices=["got", "missed", "unresolved"])
+    record.add_argument("--sure", choices=CONFIDENCE, default="unstated", help="confidence in the graded answer")
+    record.add_argument("--initial", help="first choice before a follow-up")
+    record.add_argument("--reason", help="reason supplied for the unchanged first choice without a hint")
+    record.add_argument("--prompted", action="store_true", help="a hint came before the first answer")
+    record.add_argument("--initial-sure", choices=CONFIDENCE, help="confidence in the first choice")
+    record.add_argument("--final", help="completed answer after the prompt, before feedback")
     record.add_argument("--note")
     record.add_argument("--observed", action="store_true", help="the learner carried out the item's observable check")
     record.set_defaults(run=cmd_record)
+    dispute = sub.add_parser("dispute", help="withdraw the last grade for this session and item")
+    dispute.add_argument("session")
+    dispute.add_argument("item")
+    dispute.add_argument("--note", required=True)
+    dispute.set_defaults(run=cmd_dispute)
     card = sub.add_parser("card", help="print the result card for a session")
-    card.add_argument("session")
+    card.add_argument("session", nargs="?", help="defaults to the session with the latest attempt")
+    card.add_argument("--brief", action="store_true", help="show scores, unfinished work and review date")
     card.set_defaults(run=cmd_card)
     due = sub.add_parser("due", help="list what is due for a test today")
     due.add_argument("--json", action="store_true")
