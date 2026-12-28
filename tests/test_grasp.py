@@ -4,6 +4,7 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 SKILL = Path(__file__).resolve().parents[1] / "skills" / "grasp"
@@ -681,6 +682,49 @@ class GraspTest(Base):
         self.run_cli("progress")
         self.assertEqual(draft.read_text(), "my draft")
         self.assertEqual([p.name for p in Path(self.home.name).iterdir() if p.name.startswith(".grasp-")], [])
+
+    def test_concurrent_batches_keep_every_item_with_unique_ids(self):
+        def save(batch):
+            rows = [item(f"batch {batch} idea {i}", "understanding") for i in range(50)]
+            return self.add(*rows, met=True).stdout
+
+        with ThreadPoolExecutor(max_workers=6) as pool:
+            outputs = list(pool.map(save, range(6)))
+
+        rows = [json.loads(line) for line in self.items_file().read_text().splitlines()]
+        self.assertEqual(len(rows), 300)
+        self.assertEqual(len({row["idea"] for row in rows}), 300)
+        self.assertEqual({row["id"] for row in rows}, {f"compound-interest-{i}" for i in range(1, 301)})
+        for output in outputs:
+            self.assertIn("next test of this material", output)
+        self.run_cli("validate")
+        page = (Path(self.home.name) / "PROGRESS.md").read_text()
+        self.assertEqual(page.strip(), self.run_cli("progress").stdout.strip())
+
+    def test_keep_reports_a_saved_batch_when_the_log_is_damaged(self):
+        self.run_cli("home")
+        log = Path(self.home.name) / "log.jsonl"
+        log.write_text('{"incomplete":')
+        done = self.add(item("rates", "understanding"), item("growth", "application"), met=True)
+        self.assertIn("compound-interest-1", done.stdout)
+        self.assertIn("compound-interest-2", done.stdout)
+        self.assertIn("Saved, but could not refresh progress", done.stdout)
+        self.assertIn("Do not repeat the save", done.stdout)
+        self.assertIn("line 1 is not valid JSON", done.stdout)
+        self.assertNotIn("next test of", done.stdout)
+        log.write_text("")
+        self.run_cli("progress")
+        self.assertIn("ok: 2 items, 0 attempts", self.run_cli("validate").stdout)
+
+    def test_record_reports_success_when_the_review_date_cannot_be_computed(self):
+        self.add(item("growth", "understanding"))
+        session = self.session()
+        self.day = "9999-12-31"
+        done = self.record(session, 1, "got")
+        self.assertIn("recorded compound-interest-1", done.stdout)
+        self.assertIn("Do not repeat the save", done.stdout)
+        self.assertNotIn("next test of", done.stdout)
+        self.assertIn("ok: 1 items, 1 attempts", self.run_cli("validate").stdout)
 
     def test_an_attempt_is_reported_saved_even_when_the_progress_page_cannot_be_rebuilt(self):
         outside = tempfile.TemporaryDirectory()

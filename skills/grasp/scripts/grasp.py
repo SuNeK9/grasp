@@ -8,6 +8,7 @@ Standard library only.
 import argparse
 import ast
 import datetime as dt
+import fcntl
 import json
 import operator
 import os
@@ -16,6 +17,7 @@ import secrets
 import sys
 import tempfile
 import unicodedata
+from contextlib import contextmanager
 from pathlib import Path
 
 # A quality an item can test directly. Retention and metacognition are never
@@ -105,14 +107,30 @@ def owns(root):
         return False
 
 
+@contextmanager
+def record_lock():
+    # Lock the directory itself, before first use can race to create the marker or log.
+    # This leaves no lock file in a folder that might belong to someone else.
+    root = home()
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW)
+    except OSError as error:
+        raise Problem(f"cannot open record folder {root}: {error}") from error
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        yield
+    finally:
+        os.close(fd)
+
+
 def ensure_home():
     """Use the record folder only if this script made it. It never writes into a folder it does not own."""
     root = home()
     if not owns(root):
-        if root.is_symlink() or (root.exists() and (not root.is_dir() or any(root.iterdir()))):
+        if root.is_symlink() or any(root.iterdir()):
             raise Problem(f"{root} already holds other files and was not made by grasp. "
                           "Nothing was written. Set GRASP_HOME to an empty or new folder.")
-        root.mkdir(parents=True, exist_ok=True)
         (root / MARKER).write_text(MARKER_TEXT)
     if (root / "subjects").is_symlink():
         raise Problem(f"{root / 'subjects'} is a link. Nothing was written.")
@@ -530,9 +548,8 @@ def cmd_add(args):
     ensure_home()
     name = args.subject.strip()
     subject = slug(name)
-    text = Path(args.file).read_text() if args.file else sys.stdin.read()
     incoming = []
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(args.text.splitlines(), 1):
         if not line.strip():
             continue
         try:
@@ -567,10 +584,7 @@ def cmd_add(args):
         kept.add((subject, row["idea"]))
         append_jsonl(path, row)
         print(f"{row['id']}  {row['quality']}  {row['idea']}")
-    if args.met:
-        states = idea_states()
-        print(f"next test of this material: {nice_date(min(states[key]['due'] for key in kept))}")
-    refresh_progress()
+    refresh_progress(kept=kept if args.met else None)
 
 
 def cmd_item(args):
@@ -589,7 +603,7 @@ def cmd_map(args):
         guard(path)
         print(path.read_text() if path.exists() else "No map saved for this subject yet.", end="" if path.exists() else "\n")
         return
-    text = Path(args.file).read_text() if args.file else sys.stdin.read()
+    text = args.text
     if not text.strip():
         raise Problem("the map is empty; nothing was saved")
     # A second session must build on the first map, not wipe it.
@@ -657,9 +671,8 @@ def cmd_record(args):
     if args.note:
         row["note"] = args.note
     append_jsonl(home() / "log.jsonl", row)
-    state = idea_states(rows + [row])[idea_key(row)]
-    print(f"recorded {item['id']}: {args.result}; next test of {item['idea']} on {state['due']}")
-    refresh_progress()
+    print(f"recorded {item['id']}: {args.result}")
+    refresh_progress(recorded=row)
 
 
 def brief_card(rows, lesson, due, gap):
@@ -878,12 +891,19 @@ def write_progress():
     put(home() / "PROGRESS.md", progress_text())
 
 
-def refresh_progress():
-    """Rebuild the page after a save. The save already happened, so a failure here must not look like a failed save."""
+def refresh_progress(*, kept=None, recorded=None):
+    """A failed report must never make a committed save look safe to retry."""
     try:
+        if kept:
+            states = idea_states()
+            print(f"next test of this material: {nice_date(min(states[key]['due'] for key in kept))}")
+        elif recorded:
+            state = idea_states()[idea_key(recorded)]
+            print(f"next test of {recorded['idea']} on {state['due']}")
         write_progress()
-    except (Problem, OSError) as error:
-        print(f"saved, but the progress page was not rebuilt ({error}). Do not repeat the save; run: grasp.py progress")
+    except (Problem, OSError, ValueError, OverflowError, LookupError, TypeError, AttributeError) as error:
+        print(f"Saved, but could not refresh progress ({error}). Do not repeat the save. "
+              "Check the record with grasp.py validate, then run grasp.py progress after fixing the problem.")
 
 
 def cmd_progress(args):
@@ -1016,8 +1036,12 @@ def main(argv=None):
     sub.add_parser("validate", help="check every item and the log").set_defaults(run=cmd_validate)
     args = parser.parse_args(argv)
     try:
-        return args.run(args) or 0
-    except Problem as problem:
+        # A caller still composing a lesson must not block another session.
+        if args.cmd == "add" or (args.cmd == "map" and not args.show):
+            args.text = Path(args.file).read_text() if args.file else sys.stdin.read()
+        with record_lock():
+            return args.run(args) or 0
+    except (Problem, OSError) as problem:
         print(f"grasp: {problem}", file=sys.stderr)
         return 2
 

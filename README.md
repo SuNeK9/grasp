@@ -143,11 +143,11 @@ for the nine qualities of learning and how Grasp chooses what to practise.
 
 ## Install
 
-You need Python 3.9 or newer and a local agent that can run Python.
+You need Python 3.9 or newer on macOS or Linux and a local agent that can run Python.
 Install the whole [skill folder](skills/grasp). The tutor uses the
 references to plan lessons and the script to keep your record.
 
-On macOS or Linux, clone the repo once in a directory you want to keep.
+Clone the repo once in a directory you want to keep.
 
 ```sh
 git clone https://github.com/karanb192/grasp.git
@@ -291,7 +291,8 @@ scores and review dates from a log you can read. It creates `~/grasp-record`
 on first use. Set `GRASP_HOME` to choose another new or empty folder.
 
 Grasp doesn't upload the folder or run Git in it. Your agent handles the
-conversation and any material you give it.
+conversation and any material you give it. Read [Security](SECURITY.md)
+for what the files contain and how to report a problem privately.
 
 <details>
 <summary>Files and review history</summary>
@@ -307,6 +308,12 @@ config.json                     the gaps between tests, in days
 If the final answer in a lesson needed a prompt or its grade no longer
 holds, the lesson can reappear when you ask to continue. The earlier attempts
 stay in the log. You can back up the folder yourself.
+
+On the same machine, Grasp runs one record command at a time per folder.
+Two sessions can add questions without reusing an item ID. If Grasp confirms
+a save but warns that it couldn't refresh progress, the data is already on
+disk. Avoid repeating the save. Ask your agent to validate the record and
+rebuild progress after resolving the warning.
 
 </details>
 
@@ -325,7 +332,10 @@ also teaches by asking questions. It offers a summary you can paste into a
 new chat. Grasp uses a local record to carry practice and unfinished lessons
 between chats.
 
-## Develop
+## Development
+
+Grasp uses the [MIT license](LICENSE). See [Contributing](CONTRIBUTING.md)
+for how to report a bug, try changes in a temporary record and send a pull request.
 
 ```sh
 python3 -m unittest discover -s tests
