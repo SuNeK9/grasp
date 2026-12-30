@@ -2,11 +2,13 @@
 
 How do you tell when you've actually learned something?
 
-Grasp is a tutor for Claude Code and Codex. It asks you to make a prediction,
-uses your reasoning to decide what to teach and remembers where you got
-stuck. Come back days later to try a fresh problem.
+Grasp is a tutor for anything you want to learn. It asks you to make a
+prediction, uses your reasoning to decide what to teach and remembers where
+you got stuck. Come back days later to try a fresh problem.
 
-[Install Grasp](#install) or try this example here. The page won't save your answers.
+It runs inside an AI agent that reads skills, such as Claude Code or Codex.
+[Install Grasp](#install) or try this example here. The page won't save
+your answers.
 
 ## Which would you bet on?
 
@@ -145,9 +147,78 @@ true and one player still has an advantage?
 
 ## Install
 
-You need Python 3.9 or newer on macOS or Linux and a local agent that can run Python.
-Install the whole [skill folder](skills/grasp). The tutor uses the
-references to plan lessons and the script to keep your record.
+Grasp is a skill folder and one Python script. It is built for any agent
+that reads skills, can run Python 3.9 or newer on macOS or Linux and keeps
+files between chats. So far it has been tried in Claude Code and Codex,
+which install it as a plugin.
+
+If you already linked a clone of Grasp for an agent, remove that link first
+so the skill isn't listed twice.
+
+[Claude Code](https://code.claude.com/docs/en/discover-plugins)
+
+```sh
+claude plugin marketplace add karanb192/grasp
+claude plugin install grasp@grasp
+```
+
+[Codex](https://developers.openai.com/codex/plugins/)
+
+```sh
+codex plugin marketplace add karanb192/grasp
+codex plugin add grasp@grasp
+```
+
+To check the install, open a new chat and type `/grasp` in Claude Code or
+`$grasp` in Codex. Grasp should appear in the list.
+
+<details>
+<summary>Update the plugin</summary>
+
+Claude Code
+
+```sh
+claude plugin marketplace update grasp
+claude plugin update grasp@grasp
+```
+
+Codex
+
+```sh
+codex plugin marketplace upgrade grasp
+codex plugin add grasp@grasp
+```
+
+Start a new chat after an update. Your record in `~/grasp-record` stays
+where it is.
+
+</details>
+
+<details>
+<summary>Remove the plugin</summary>
+
+Claude Code
+
+```sh
+claude plugin uninstall grasp@grasp
+```
+
+Codex
+
+```sh
+codex plugin remove grasp@grasp
+```
+
+Removing the plugin leaves your record in `~/grasp-record`.
+
+</details>
+
+<details>
+<summary>Install from a clone, or in another agent</summary>
+
+Use one route per agent, the plugin or the link. Link the whole
+[skill folder](skills/grasp). The tutor uses the references
+to plan lessons and the script to keep your record.
 
 Clone the repo once in a directory you want to keep.
 
@@ -157,21 +228,26 @@ git clone https://github.com/karanb192/grasp.git
 
 From the same directory, run the line for your agent.
 
-[Claude Code](https://code.claude.com/docs/en/skills)
+Claude Code
 
 ```sh
 mkdir -p ~/.claude/skills && ln -s "$PWD/grasp/skills/grasp" ~/.claude/skills/
 ```
 
-[Codex](https://developers.openai.com/codex/skills/)
+Codex
 
 ```sh
 mkdir -p ~/.agents/skills && ln -s "$PWD/grasp/skills/grasp" ~/.agents/skills/
 ```
 
-To check the install, open a new chat and type `/grasp` in Claude Code or
-`$grasp` in Codex. Grasp should appear in the list. If it doesn't, check
-that the link points to `skills/grasp` inside your clone.
+For any other agent, link the same folder into the place where that agent
+looks for skills. To check, ask the agent which skills it has and look for
+Grasp.
+
+If Grasp doesn't appear in the list, check that the link points to
+`skills/grasp` inside your clone.
+
+</details>
 
 ## Try it on your own subject
 
